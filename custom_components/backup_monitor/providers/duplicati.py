@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import logging
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Awaitable, Callable
 
+from aiohttp import ClientResponseError
 from homeassistant.core import HomeAssistant
 
 from ..const import CONF_BASE_URL, CONF_PASSWORD, CONF_VERIFY_SSL
@@ -23,13 +24,11 @@ class DuplicatiClient:
         self._access_token: str | None = None
 
     async def async_validate(self) -> None:
-        await self._ensure_bearer()
         backups = await self._get_backups()
         if not backups:
             raise ValueError("Connected to Duplicati but no backups were returned")
 
     async def async_fetch(self) -> dict[str, Any]:
-        await self._ensure_bearer()
         backups = await self._get_backups()
 
         jobs: dict[str, dict[str, Any]] = {}
@@ -85,21 +84,20 @@ class DuplicatiClient:
         return {"jobs": jobs, "raw": {"job_count": len(jobs)}}
 
     async def async_run_job(self, job_id: str) -> None:
-        await self._ensure_bearer()
-        await json_post(
-            self._session,
-            f"{self.base_url}/api/v1/backup/{job_id}/run",
-            {},
-            headers=self._auth_headers(),
+        await self._with_reauth(
+            lambda: json_post(
+                self._session,
+                f"{self.base_url}/api/v1/backup/{job_id}/run",
+                {},
+                headers=self._auth_headers(),
+            )
         )
 
     def _auth_headers(self) -> dict[str, str]:
         return {"Authorization": f"Bearer {self._access_token}"} if self._access_token else {}
 
-    async def _ensure_bearer(self) -> None:
-        if self._access_token:
-            return
-
+    async def _login(self) -> None:
+        """Request a fresh access token with the configured password."""
         login_data = await json_post(
             self._session,
             f"{self.base_url}/api/v1/auth/login",
@@ -110,11 +108,35 @@ class DuplicatiClient:
             raise ValueError("Duplicati login did not return an access token")
         self._access_token = token
 
+    async def _ensure_bearer(self) -> None:
+        if not self._access_token:
+            await self._login()
+
+    async def _with_reauth(self, request: Callable[[], Awaitable[Any]]) -> Any:
+        """Run a request; on 401 (expired access token) log in again and retry once.
+
+        Duplicati access tokens are short-lived (observed: about 15 minutes). The
+        request callable is invoked again after the new login, so it must build
+        its headers (self._auth_headers()) when it is called.
+        """
+        await self._ensure_bearer()
+        try:
+            return await request()
+        except ClientResponseError as err:
+            if err.status != 401:
+                raise
+            _LOGGER.debug("Duplicati returned 401, access token expired - logging in again")
+            self._access_token = None
+            await self._login()
+            return await request()
+
     async def _get_backups(self) -> list[dict[str, Any]]:
-        data = await json_get(
-            self._session,
-            f"{self.base_url}/api/v1/backups",
-            headers=self._auth_headers(),
+        data = await self._with_reauth(
+            lambda: json_get(
+                self._session,
+                f"{self.base_url}/api/v1/backups",
+                headers=self._auth_headers(),
+            )
         )
 
         if isinstance(data, list):
