@@ -67,9 +67,7 @@ class DuplicatiClient:
 
             last_error = metadata.get("LastErrorMessage")
             last_error_date = metadata.get("LastErrorDate")
-            last_result = "success"
-            if last_error or last_error_date:
-                last_result = "error"
+            last_result = _derive_last_result(last_finished, last_error, last_error_date)
 
             jobs[jid] = {
                 "job_id": jid,
@@ -186,6 +184,22 @@ def _extract_token(data: Any) -> str | None:
     if isinstance(data, str) and data.strip():
         return data.strip()
     return None
+
+
+def _derive_last_result(
+    last_finished: datetime | None, last_error: Any, last_error_date: Any
+) -> str:
+    """Return "error" only if the stored error is not older than the last finished backup.
+
+    Duplicati keeps LastErrorMessage/LastErrorDate after later successful runs,
+    so an old error must not mark a job as failed once a newer backup finished.
+    """
+    if not last_error and not last_error_date:
+        return "success"
+    error_time = _parse_time(last_error_date)
+    if last_finished and error_time and error_time < last_finished:
+        return "success"
+    return "error"
 
 
 def _parse_time(v: Any) -> datetime | None:
