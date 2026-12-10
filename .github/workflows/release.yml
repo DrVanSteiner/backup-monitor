@@ -1,0 +1,37 @@
+name: Release
+
+# Creates a tag and GitHub release whenever main has a manifest version
+# that has no release yet, so the Marketplace (HACS) offers it as an update.
+on:
+  push:
+    branches: [main]
+    paths:
+      - custom_components/backup_monitor/manifest.json
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Read version from manifest
+        id: version
+        run: |
+          version=$(jq -r .version custom_components/backup_monitor/manifest.json)
+          echo "tag=v${version}" >> "$GITHUB_OUTPUT"
+
+      - name: Create release if it does not exist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists, nothing to do."
+            exit 0
+          fi
+          gh release create "$TAG" --target "$GITHUB_SHA" --title "$TAG" --generate-notes
